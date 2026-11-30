@@ -10,6 +10,11 @@ import plotly.graph_objects as go
 from openpyxl.styles import PatternFill, Font, Alignment, Border, Side
 from datetime import datetime, timedelta, timezone
 
+try:
+    import lab_parsers   # IDEXX and VetLab report parsers (lab_parsers.py, same folder)
+except Exception:        # USYD reports still work if the module or its packages are missing
+    lab_parsers = None
+
 # ============================================================================
 # 1. PAGE CONFIG
 # ============================================================================
@@ -97,6 +102,12 @@ st.markdown(f"""
         box-shadow:0 6px 16px rgba(29,111,214,0.24); }}
     .kpi-total .kpi-num {{ color:{WHITE}; font-size:3.4rem; }}
     .kpi-total .kpi-lab {{ color:{WHITE}; }}
+    .labcard {{ background:{WHITE}; border:1px solid {LINE}; border-top:5px solid {BLUE_600};
+        border-radius:14px; padding:0.9rem 1.1rem; box-shadow:0 3px 14px rgba(46,45,44,0.06);
+        text-align:center; margin-bottom:0.8rem; }}
+    .labcard-name {{ font-size:1.05rem; font-weight:800; color:{BLUE_800}; }}
+    .labcard-num {{ font-size:2.4rem; font-weight:900; line-height:1.15; color:{INK}; }}
+    .labcard-sub {{ font-size:0.95rem; font-weight:600; color:{INK}; }}
     .callout {{ background:{WHITE}; border:1px solid {LINE}; border-radius:13px;
         padding:0.9rem 1.15rem; margin:0.6rem 0; box-shadow:0 2px 10px rgba(46,45,44,0.05); }}
     .callout-head {{ display:flex; align-items:center; gap:0.55rem; font-weight:800;
@@ -194,6 +205,7 @@ ABX_FULL = {
     "RD5": "Rifampicin", "FA10": "Fusidic acid", "AN30": "Amikacin", "IPM10": "Imipenem",
     "VA30": "Vancomycin", "Ceftiofur": "Ceftiofur", "Polymyxin B": "Polymyxin B",
     "Pradofloxacin": "Pradofloxacin", "Tobramycin": "Tobramycin",
+    "Ciprofloxacin": "Ciprofloxacin", "Norfloxacin": "Norfloxacin",
 }
 
 PDF_COLUMNS = [
@@ -224,10 +236,34 @@ PDF_ABX_MAP = {
 # These are filled from the report only (the sheet never carries a value for them).
 # Kept as full names until Kate confirms the preferred abbreviations.
 REPORT_ONLY_ABX = ["Ceftiofur", "Polymyxin B", "Pradofloxacin", "Tobramycin"]
-ALL_ABX = CANON_ABBREVS + REPORT_ONLY_ABX
+# Antibiotics only other laboratories report. Their columns are dropped from the
+# output when no uploaded report has a value, so a USYD-only run looks as before.
+EXTERNAL_ONLY_ABX = ["Ciprofloxacin", "Norfloxacin"]
+ALL_ABX = CANON_ABBREVS + REPORT_ONLY_ABX + EXTERNAL_ONLY_ABX
+
+# Reporting laboratories. USYD is the default; the others are read by lab_parsers.py.
+USYD_LAB = "USYD"
+LAB_LABELS = {"vetlab": "VetLab (Murdoch)", "idexx": "IDEXX"}
+ALL_LABS_OPTION = "All laboratories combined"
+
+# Drug names from lab_parsers.py -> this app's antibiotic columns.
+EXTERNAL_ABX_MAP = {
+    "amikacin": "AN30", "ampicillin": "AM10", "amoxicillin-clavulanate": "AMC30",
+    "cefazolin": "CZN 30", "cefovecin": "CVN30", "cefoxitin": "FOX30", "ceftazidime": "CAZ30",
+    "ceftiofur": "Ceftiofur", "cephalexin": "CL30", "chloramphenicol": "C30",
+    "ciprofloxacin": "Ciprofloxacin", "clindamycin": "CC2", "doxycycline": "DO30",
+    "enrofloxacin": "ENR5", "erythromycin": "E15", "fusidic acid": "FA10", "gentamicin": "GM 10",
+    "imipenem": "IPM10", "marbofloxacin": "MAR", "neomycin": "N30", "nitrofurantoin": "F/M300",
+    "norfloxacin": "Norfloxacin", "oxacillin": "OX1", "penicillin": "P10",
+    "polymyxin b": "Polymyxin B", "pradofloxacin": "Pradofloxacin", "rifampicin": "RD5",
+    "streptomycin": "S5", "ticarcillin": "TIC75", "ticarcillin-clavulanate": "TIM85",
+    "tobramycin": "Tobramycin", "trimethoprim-sulfamethoxazole": "SXT", "vancomycin": "VA30",
+}
+HOST_SPECIES = {"dog": "Canine", "canine": "Canine", "cat": "Feline", "feline": "Feline",
+                "horse": "Equine", "equine": "Equine"}
 
 OUTPUT_COLUMNS = [
-    "Arrival Date", "Report Date", "Lab Reference", "Clinic", "Species", "Breed", "Age",
+    "Arrival Date", "Report Date", "Laboratory", "Lab Reference", "Clinic", "Species", "Breed", "Age",
     "Sex", "Neutered", "Sample Type", "Site", "Sample Site (Detailed)", "Purity",
     "Isolate", "Gram reaction", "MALDI Score",
 ] + ALL_ABX
@@ -840,6 +876,80 @@ def parse_pdf_metadata(file_object):
     return records
 
 
+def _external_records(data, lab):
+    """Records from an IDEXX or VetLab report, in the same shape parse_pdf_metadata returns."""
+    label = LAB_LABELS[lab]
+    parsed, notes = lab_parsers.parse_external_report(data, lab)
+    # MICs are not kept in the master sheet, and no-isolate reports get their own list.
+    notes = [n for n in notes if "MIC for" not in n and "no isolates with" not in n
+             and "no susceptibility table" not in n]
+    records = []
+    for r in parsed:
+        ref = r["Lab Reference"] if r["Lab Reference"] not in ("NA", "") else None
+        site, detail = clean_site(r["Site"])
+        rec = {
+            "Arrival Date": r["Arrival Date"], "Report Date": r["Report Date"],
+            "Lab Reference": ref or "NA",
+            "Species": HOST_SPECIES.get(r["Species"].lower(), r["Species"]),
+            "Breed": normalize_breed(r["Breed"]), "Age": r["Age"],
+            "Sex": r["Sex"], "Neutered": r["Neutered"],
+            "Sample Type": r["Sample Type"], "Site": site, "Sample Site (Detailed)": detail,
+            "Purity": r["Purity"], "_cp_key": ref, "_clinic": r["Clinic"], "_lab": label,
+        }
+        isolate = clean_isolate_name(r["Isolate"]) if r["results"] else "NA"
+        if isolate == "NA":   # no isolate: listed and counted, not a table row
+            reason = "No significant growth" if r["Isolate"] == "No growth" else "No isolate extracted"
+            rec.update({"Sample Type": "NA", "Site": "NA", "Sample Site (Detailed)": "NA", "Purity": "NA",
+                        "Isolate": reason, "_isolate_key": "", "_no_growth": reason, "_susc": {}})
+            records.append(rec)
+            continue
+        susc = {}
+        for drug, value in r["results"].items():
+            col = EXTERNAL_ABX_MAP.get(drug)
+            if col:
+                susc.setdefault(col, value)
+            else:
+                notes.append(f"{ref or label}: {drug.capitalize()} ({value}) has no column in the master sheet")
+        rec.update({"Isolate": isolate, "_isolate_key": isolate.lower(), "_susc": susc,
+                    "_marker": r.get("Resistance Marker", "")})
+        records.append(rec)
+    return records, [f"{label}: {note}" for note in notes]
+
+
+def parse_report(file_object):
+    """Read one uploaded PDF with the parser for its laboratory.
+    Returns (records, notes). Anything not recognised as IDEXX or VetLab goes to the
+    USYD parser exactly as before."""
+    if lab_parsers is not None:
+        data = file_object.getvalue() if hasattr(file_object, "getvalue") else file_object.read()
+        if hasattr(file_object, "seek"):
+            file_object.seek(0)
+        lab = lab_parsers.detect_lab(data)
+        if lab in LAB_LABELS:
+            return _external_records(data, lab)
+        if lab == "scan":
+            if not lab_parsers.OCR_AVAILABLE:
+                raise ValueError("this is a scanned report and OCR (Tesseract) is not installed on the server")
+            raise ValueError("scanned report from a laboratory the tool does not recognise yet")
+    return parse_pdf_metadata(file_object), []
+
+
+def _ref_label(ref):
+    """'CP 25-1234' for USYD case numbers, the lab's own number otherwise."""
+    return f"CP {ref}" if re.fullmatch(r"\d{2}-\d{4,5}", str(ref)) else str(ref)
+
+
+def _finish_table(df):
+    """USYD rows first, then each other laboratory; drop other-laboratory antibiotic
+    columns that hold no result so a USYD-only table is unchanged."""
+    if df.empty:
+        return df
+    order = df["Laboratory"].map(lambda lab: (lab != USYD_LAB, lab))
+    df = df.assign(_order=order).sort_values(["_order", "Lab Reference", "Isolate"]).drop(columns="_order")
+    empty = [c for c in EXTERNAL_ONLY_ABX if c in df.columns and df[c].isin(["NA", "", None]).all()]
+    return df.drop(columns=empty).reset_index(drop=True)
+
+
 # ============================================================================
 # 7. AST ANTIBIOTIC LOOKUP + DIRECT EXTRACTION
 # ============================================================================
@@ -963,8 +1073,10 @@ def build_dataframe(pdf_records, ast_lookup):
             continue
         key = (rec["_cp_key"], rec["_isolate_key"])
         merged = {col: rec[col] for col in PDF_COLUMNS}
+        merged["Laboratory"] = rec.get("_lab", USYD_LAB)
         merged["Gram reaction"] = gram_status(rec["Isolate"])
-        if key in ast_lookup:
+        external = merged["Laboratory"] != USYD_LAB   # other labs are never in the AST sheet
+        if key in ast_lookup and not external:
             vals = ast_lookup[key]
             diffs = cross_check(rec, vals)
             if diffs:
@@ -979,7 +1091,9 @@ def build_dataframe(pdf_records, ast_lookup):
                 merged[abx] = rec_susc.get(abx, "NA")
         else:
             label = f'{rec["Lab Reference"]}: {rec["Isolate"]}'
-            if rec["_cp_key"] in cp_set:
+            if external:
+                pass
+            elif rec["_cp_key"] in cp_set:
                 sheet_has = ", ".join(sorted(cp_isos.get(rec["_cp_key"], set())))
                 name_diff.append(f'{label} (sheet has: {sheet_has})')
             else:
@@ -994,26 +1108,29 @@ def build_dataframe(pdf_records, ast_lookup):
     if not df.empty:
         df = df.drop_duplicates(subset=["Lab Reference", "Isolate"] + ALL_ABX, keep="first")
         df = df.sort_values(["Lab Reference", "Isolate"]).reset_index(drop=True)
-    return df, not_in_sheet, name_diff, discrepancies
+    return _finish_table(df), not_in_sheet, name_diff, discrepancies
 
 
-def build_from_pdf_only(pdf_files):
-    """Metadata-only master from reports. Antibiotic results need the AST sheet, so
-    the susceptibility columns are left blank."""
-    records, bad, cp_files = [], [], {}
-    for f in pdf_files:
-        try:
-            recs = parse_pdf_metadata(f)
-            for cp in {r["_cp_key"] for r in recs if r["_cp_key"]}:
-                cp_files.setdefault(cp, []).append(f.name)
-            records.extend(recs)
-        except Exception as e:
-            bad.append(f"{f.name}: {e}")
+def build_from_pdf_only(pdf_files, records=None):
+    """Master table from the reports alone: susceptibility comes from each report's own
+    table. Pass records that are already parsed to avoid reading the files twice."""
+    bad, cp_files = [], {}
+    if records is None:
+        records = []
+        for f in pdf_files:
+            try:
+                recs, _ = parse_report(f)
+                for cp in {r["_cp_key"] for r in recs if r["_cp_key"]}:
+                    cp_files.setdefault(cp, []).append(f.name)
+                records.extend(recs)
+            except Exception as e:
+                bad.append(f"{f.name}: {e}")
     rows = []
     for rec in records:
         if rec.get("_no_growth"):     # no-growth markers are not isolate rows
             continue
         merged = {col: rec[col] for col in PDF_COLUMNS}
+        merged["Laboratory"] = rec.get("_lab", USYD_LAB)
         merged["Clinic"] = rec.get("_clinic", "NA")
         merged["Gram reaction"] = gram_status(rec["Isolate"])
         merged["MALDI Score"] = "NA"
@@ -1025,14 +1142,14 @@ def build_from_pdf_only(pdf_files):
     if not df.empty:
         df = df.drop_duplicates(subset=["Lab Reference", "Isolate"], keep="first")
         df = df.sort_values(["Lab Reference", "Isolate"]).reset_index(drop=True)
-    return df, bad, cp_files
+    return _finish_table(df), bad, cp_files
 
 
 def find_duplicate_uploads(cp_files, pdf_files):
     dupes = []
     for cp, files in sorted(cp_files.items()):
         if len(files) > 1:
-            dupes.append(f"CP {cp} appears in {len(files)} uploaded files ({', '.join(sorted(set(files)))})")
+            dupes.append(f"{_ref_label(cp)} appears in {len(files)} uploaded files ({', '.join(sorted(set(files)))})")
     names = [f.name for f in pdf_files]
     for n in sorted({x for x in names if names.count(x) > 1}):
         if not any(n in fs and len(fs) > 1 for fs in cp_files.values()):
@@ -1103,7 +1220,9 @@ with st.sidebar:
         "Run it with either:\n\n"
         "1. Reports on their own\n"
         "2. Reports + AST sheet: matched on CP and isolate, cross-checked, and susceptibility added\n\n"
-        "Then download the master sheet.")
+        "Then download the master sheet.\n\n"
+        "Reports from USYD, IDEXX and VetLab (Murdoch) are recognised automatically. "
+        "Scanned reports are read with OCR, so check any value marked CHECK against the PDF.")
     st.divider()
     st.markdown(f"<h3 style='color:{BLUE_800};font-size:1.3rem;font-weight:800;margin-bottom:0.5rem;'>Susceptibility key</h3>",
                 unsafe_allow_html=True)
@@ -1149,14 +1268,15 @@ with tab1:
         if not pdf_files:
             st.error("Upload the PDF reports. Add the AST logging sheet as well to cross-check and add susceptibility.")
         else:
-            pdf_records, bad, cp_files, no_cp = [], [], {}, []
+            pdf_records, bad, cp_files, no_cp, lab_notes = [], [], {}, [], []
             total = len(pdf_files)
             pb = st.progress(0.0, text=f"Reading reports (0/{total})…")
             for i, f in enumerate(pdf_files):
                 # Reading fills the bar to 70%, leaving room for the build + Excel stages.
                 pb.progress(0.7 * i / total, text=f"Reading ({i + 1}/{total}): {f.name}")
                 try:
-                    recs = parse_pdf_metadata(f)
+                    recs, notes = parse_report(f)
+                    lab_notes.extend(f"{f.name}: {note}" for note in notes)
                     for cp in {r["_cp_key"] for r in recs if r["_cp_key"]}:
                         cp_files.setdefault(cp, []).append(f.name)
                     if recs and not any(r["_cp_key"] for r in recs):
@@ -1169,6 +1289,12 @@ with tab1:
             # Reports with no isolate (no growth): listed so the case count adds up.
             no_growth = sorted({f'{r["Lab Reference"]} ({r["_no_growth"]})'
                                 for r in pdf_records if r.get("_no_growth")})
+            # MRSP / ESBL as named by the reporting laboratory (other-lab reports only).
+            marker_names = {"MR": "methicillin resistant", "ESBL": "ESBL producer"}
+            markers = sorted({f'{r["Lab Reference"]}: {r["Isolate"]} ('
+                              + ", ".join(marker_names.get(m, m) for m in r["_marker"].split("/")) + ")"
+                              for r in pdf_records if r.get("_marker")})
+            st.session_state.update(lab_notes=lab_notes, markers=markers)
 
             if ast_file:
                 # ---- Reports cross-checked against the AST sheet ----
@@ -1185,7 +1311,7 @@ with tab1:
                                             no_growth=no_growth, excel_bytes=xlsx, mode="matched")
             else:
                 # ---- Reports only ----
-                final_df, bad2, _ = build_from_pdf_only(pdf_files)
+                final_df, bad2, _ = build_from_pdf_only(pdf_files, records=pdf_records)
                 bad = bad + [b for b in bad2 if b not in bad]
                 if final_df.empty:
                     st.warning("No isolates could be read from the uploaded reports.")
@@ -1205,7 +1331,8 @@ with tab1:
         mode_msg = {
             "matched": "Reports cross-checked against the AST sheet, matched on CP number and isolate. "
                        "Matched isolates take susceptibility, clinic and MALDI from the sheet; any report "
-                       "not in the sheet keeps the susceptibility read from the report itself.",
+                       "not in the sheet keeps the susceptibility read from the report itself. Reports from "
+                       "other laboratories are not in the sheet, so they always use the report's own results.",
             "pdf": "Built from the PDF reports only. Susceptibility is read from each report's own "
                    "susceptibility table; clinic and MALDI are not in the reports.",
         }.get(mode, "")
@@ -1234,7 +1361,7 @@ with tab1:
                            "#d99000", "#FBF1D6", ordered=False)
 
         if st.session_state.get('no_cp'):
-            render_callout("No CP number found (shown as NA; check these reports)",
+            render_callout("No CP or lab reference number found (shown as NA; check these reports)",
                            sorted(st.session_state['no_cp']), "#d99000", "#FBF1D6", ordered=False)
 
         if st.session_state.get('no_growth'):
@@ -1246,16 +1373,25 @@ with tab1:
             render_callout("Report and AST sheet disagree (check these)", st.session_state['discrepancies'],
                            "#c77f00", "#F7EAD2", ordered=False)
 
+        if st.session_state.get('lab_notes'):
+            render_callout("Other-laboratory reports: check these against the PDF",
+                           st.session_state['lab_notes'], "#FF2D2D", "#FFE4E4", ordered=False)
+
+        if st.session_state.get('markers'):
+            render_callout("Flagged by the reporting laboratory (MRSP / ESBL)",
+                           st.session_state['markers'], "#14539a", "#E4F1FC", ordered=False)
+
         # Grouped review lists from the final table.
         typo_map, intr_map = {}, {}
+        abx_in_table = [a for a in ALL_ABX if a in final_df.columns]
         for _, r in final_df.iterrows():
             key = f'{r["Lab Reference"]}: {r["Isolate"]}'
-            for abx in ALL_ABX:
+            for abx in abx_in_table:
                 v = r[abx]
                 if v == "INTR":
-                    intr_map.setdefault(key, []).append(abx)
+                    intr_map.setdefault(key, []).append(ABX_FULL.get(abx, abx))
                 elif v not in ("S", "I", "R", "INTR", "NA", "", None) and not (isinstance(v, float) and pd.isna(v)):
-                    typo_map.setdefault(key, []).append(f"{abx} = {v}")
+                    typo_map.setdefault(key, []).append(f"{ABX_FULL.get(abx, abx)} = {v}")
 
         if typo_map:
             items = [f"{k} ({', '.join(vs)})" for k, vs in sorted(typo_map.items())]
@@ -1288,6 +1424,31 @@ with tab2:
         st.info("Process data in the first tab to unlock analytics.")
     else:
         df = st.session_state['processed_data'].copy()
+        if "Laboratory" not in df.columns:
+            df["Laboratory"] = USYD_LAB
+
+        # Summary per laboratory (always all labs, whatever is selected below)
+        all_clean = df[~df["Isolate"].isin(["nan", "NA", "Na", ""])]
+        lab_names = sorted(all_clean["Laboratory"].unique(), key=lambda x: (x != USYD_LAB, x))
+        with st.container(border=True):
+            section("Isolates by laboratory")
+            for start in range(0, len(lab_names), 4):
+                cards = st.columns(4)
+                for card, lab_name in zip(cards, lab_names[start:start + 4]):
+                    sub = all_clean[all_clean["Laboratory"] == lab_name]
+                    n_iso, n_case, n_org = len(sub), sub["Lab Reference"].nunique(), sub["Isolate"].nunique()
+                    card.markdown(
+                        f"<div class='labcard'><div class='labcard-name'>{lab_name}</div>"
+                        f"<div class='labcard-num'>{n_iso}</div>"
+                        f"<div class='labcard-sub'>isolate{'s' if n_iso != 1 else ''}</div>"
+                        f"<div class='labcard-sub'>{n_case} case{'s' if n_case != 1 else ''} · "
+                        f"{n_org} bacteria type{'s' if n_org != 1 else ''}</div></div>",
+                        unsafe_allow_html=True)
+            lab_pick = st.selectbox("Show the figures and charts below for",
+                                    [ALL_LABS_OPTION] + lab_names, key="lab_pick")
+        if lab_pick != ALL_LABS_OPTION:
+            df = df[df["Laboratory"] == lab_pick]
+        lab_suffix = "" if lab_pick == ALL_LABS_OPTION else f": {lab_pick}"
         clean = df[~df["Isolate"].isin(["nan", "NA", "Na", ""])]
 
         # KPI strip
@@ -1302,7 +1463,7 @@ with tab2:
 
         # Bacterial species distribution
         with st.container(border=True):
-            section("Bacterial species distribution")
+            section("Bacterial species distribution" + lab_suffix)
             counts = clean["Isolate"].value_counts().sort_values(ascending=True)
             y_cats, x_vals = counts.index.tolist(), [int(v) for v in counts.values]
             fig = go.Figure(go.Bar(orientation="h", y=y_cats, x=x_vals, marker_color=BLUE_600,
@@ -1359,7 +1520,7 @@ with tab2:
 
             # One organism at a time (cumulative antibiogram), defaulting to S. pseudintermedius.
             with st.container(border=True):
-                section("Resistance profile by organism")
+                section("Resistance profile by organism" + lab_suffix)
                 orgs = sorted(long_all["Isolate"].unique())
                 if orgs:
                     default = next((o for o in orgs if "pseudintermedius" in o.lower()), orgs[0])
@@ -1376,7 +1537,7 @@ with tab2:
 
             # All organisms pooled, as a high-level overview.
             with st.container(border=True):
-                section("Resistance profile: all organisms combined")
+                section("Resistance profile: all organisms combined" + (f" ({lab_pick})" if lab_suffix else ""))
                 fig_all = resistance_figure(long_all)
                 if fig_all is None:
                     st.info("No susceptibility results yet.")
@@ -1397,7 +1558,7 @@ with tab2:
 
         # Sample site distribution
         with st.container(border=True):
-            section("Sample site distribution")
+            section("Sample site distribution" + lab_suffix)
             clean_sites = df[~df["Site"].isin(["nan", "NA", "Na", ""])]
             s_counts = clean_sites["Site"].value_counts().sort_values(ascending=True)
             ys, xs = s_counts.index.tolist(), [int(v) for v in s_counts.values]
@@ -1416,7 +1577,7 @@ with tab2:
 
         # Breed prevalence (horizontal bars, one chart per host species)
         with st.container(border=True):
-            section("Breed prevalence by host species", "One count per animal.")
+            section("Breed prevalence by host species" + lab_suffix, "One count per animal.")
             unique_demo = clean.drop_duplicates(subset=['Lab Reference'])
             host_species = [s for s in unique_demo["Species"].unique() if s not in ("NA", "nan")]
             if host_species:
