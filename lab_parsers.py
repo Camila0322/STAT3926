@@ -247,7 +247,7 @@ def _ocr_page(page, key=None):
     if key is not None and key in _OCR_CACHE:
         return _OCR_CACHE[key]
     result = _ocr_page_uncached(page)
-    if key is not None:
+    if key is not None and key[1] == 0:   # only the page used to identify the lab is kept
         _OCR_CACHE[key] = result
     return result
 
@@ -597,17 +597,30 @@ def _parse_idexx_page(page, notes, pno, key=None):
     return meta, isolates
 
 
-def parse_idexx(pdf_bytes):
-    """One PDF may hold pages from several IDEXX reports; isolates are grouped by LAB #."""
+def parse_idexx(pdf_bytes, progress=None):
+    """One PDF may hold pages from several IDEXX reports; isolates are grouped by LAB #.
+    progress(page_number, page_count) is called after each page, so a long scanned
+    file can show how far it has got."""
     notes, groups, order = [], {}, []
     last_ref = None
     digest = hashlib.md5(pdf_bytes).hexdigest()
     with pdfplumber.open(io.BytesIO(pdf_bytes)) as pdf:
+        total = len(pdf.pages)
         for pno, page in enumerate(pdf.pages, 1):
             if len((page.extract_text() or "").strip()) < 50 and not ocr_available():
                 notes.append(f"Page {pno} is a scan and needs OCR (Tesseract), which is not installed")
                 continue
             meta, isolates = _parse_idexx_page(page, notes, pno, key=(digest, pno - 1))
+            # Free this page's image and layout data straight away: a long scanned file
+            # would otherwise hold every page in memory until the end.
+            _OCR_CACHE.pop((digest, pno - 1), None)
+            try:
+                page.flush_cache()
+                page.close()
+            except Exception:
+                pass
+            if progress is not None:
+                progress(pno, total)
             ref = meta.get("Lab Reference") or last_ref or "?"
             last_ref = ref
             if ref not in groups:
@@ -663,13 +676,13 @@ def parse_idexx(pdf_bytes):
     return records, notes
 
 
-def parse_external_report(pdf_bytes, lab=None):
+def parse_external_report(pdf_bytes, lab=None, progress=None):
     lab = lab or detect_lab(pdf_bytes)
     if lab == "vetlab":
         return parse_vetlab(pdf_bytes)
     if lab == "idexx":
         try:
-            return parse_idexx(pdf_bytes)
+            return parse_idexx(pdf_bytes, progress)
         finally:
             _OCR_CACHE.clear()  # page images are large; do not keep them between files
     raise ValueError("Not a VetLab or IDEXX report; use the USYD parser")
