@@ -885,7 +885,8 @@ def _external_records(data, lab):
     parsed, notes = lab_parsers.parse_external_report(data, lab)
     # MICs are not kept in the master sheet, and no-isolate reports get their own list.
     notes = [n for n in notes if "MIC for" not in n and "no isolates with" not in n
-             and "no susceptibility table" not in n]
+             and "no susceptibility table" not in n and "no rows read under" not in n
+             and "no table header found" not in n and "lab number could not be read" not in n]
     records = []
     for r in parsed:
         ref = r["Lab Reference"] if r["Lab Reference"] not in ("NA", "") else None
@@ -899,7 +900,9 @@ def _external_records(data, lab):
             "Sample Type": r["Sample Type"], "Site": site, "Sample Site (Detailed)": detail,
             "Purity": r["Purity"], "_cp_key": ref, "_clinic": r["Clinic"], "_lab": label,
         }
-        isolate = clean_isolate_name(r["Isolate"]) if r["results"] else "NA"
+        isolate = "NA" if r["Isolate"] in ("No growth", "NA") else clean_isolate_name(r["Isolate"])
+        if isolate != "NA" and not r["results"]:
+            notes.append(f"{ref or label}: {isolate} has no susceptibility results on the report")
         if isolate == "NA":   # no isolate: listed and counted, not a table row
             reason = "No significant growth" if r["Isolate"] == "No growth" else "No isolate extracted"
             rec.update({"Sample Type": "NA", "Site": "NA", "Sample Site (Detailed)": "NA", "Purity": "NA",
@@ -931,8 +934,9 @@ def parse_report(file_object):
         if lab in LAB_LABELS:
             return _external_records(data, lab)
         if lab == "scan":
-            if not lab_parsers.OCR_AVAILABLE:
-                raise ValueError("this is a scanned report and OCR (Tesseract) is not installed on the server")
+            if not lab_parsers.ocr_available():
+                raise ValueError("this is a scanned report and OCR (Tesseract) is not ready on the server. "
+                                 "If the app has just started, wait a minute and process it again")
             raise ValueError("scanned report from a laboratory the tool does not recognise yet")
     return parse_pdf_metadata(file_object), []
 
@@ -1279,6 +1283,8 @@ with tab1:
                 pb.progress(0.7 * i / total, text=f"Reading ({i + 1}/{total}): {f.name}")
                 try:
                     recs, notes = parse_report(f)
+                    for r in recs:
+                        r["_file"] = f.name
                     lab_notes.extend(f"{f.name}: {note}" for note in notes)
                     for cp in {r["_cp_key"] for r in recs if r["_cp_key"]}:
                         cp_files.setdefault(cp, []).append(f.name)
@@ -1290,7 +1296,14 @@ with tab1:
             pb.progress(0.75, text="Reports read. Building the master table…")
             dupes = find_duplicate_uploads(cp_files, pdf_files)
             # Reports with no isolate (no growth): listed so the case count adds up.
-            no_growth = sorted({f'{r["Lab Reference"]} ({r["_no_growth"]})'
+            def _report_label(r):
+                """CP number for USYD, 'IDEXX 3001234567' for other labs, the file name if neither."""
+                lab = r.get("_lab", USYD_LAB)
+                if r["Lab Reference"] == "NA":
+                    return r.get("_file", "NA") if lab == USYD_LAB else f'{lab}, file {r.get("_file", "NA")}'
+                return r["Lab Reference"] if lab == USYD_LAB else f'{lab} {r["Lab Reference"]}'
+
+            no_growth = sorted({f'{_report_label(r)} ({r["_no_growth"]})'
                                 for r in pdf_records if r.get("_no_growth")})
             # MRSP / ESBL as named by the reporting laboratory (other-lab reports only).
             marker_names = {"MR": "methicillin resistant", "ESBL": "ESBL producer"}
@@ -1452,6 +1465,17 @@ with tab2:
         if lab_pick != ALL_LABS_OPTION:
             df = df[df["Laboratory"] == lab_pick]
         lab_suffix = "" if lab_pick == ALL_LABS_OPTION else f": {lab_pick}"
+        # With several laboratories combined, every chart's hover also says where the
+        # isolates came from.
+        show_labs = lab_pick == ALL_LABS_OPTION and len(lab_names) > 1
+
+        def _lab_breakdown(frame):
+            """Laboratories behind a chart slice, as a hover list with counts."""
+            vc = frame["Laboratory"].value_counts()
+            ordered = sorted(vc.items(), key=lambda kv: (kv[0] != USYD_LAB, kv[0]))
+            return "<br>".join(f"{name} ({int(c)})" for name, c in ordered) or "none"
+
+        lab_hover = "<br><br><b>Laboratory</b><br>%{customdata[LAB]}" if show_labs else ""
         clean = df[~df["Isolate"].isin(["nan", "NA", "Na", ""])]
 
         # KPI strip
@@ -1469,10 +1493,12 @@ with tab2:
             section("Bacterial species distribution" + lab_suffix)
             counts = clean["Isolate"].value_counts().sort_values(ascending=True)
             y_cats, x_vals = counts.index.tolist(), [int(v) for v in counts.values]
+            sp_cust = [[_lab_breakdown(clean[clean["Isolate"] == org])] for org in y_cats]
             fig = go.Figure(go.Bar(orientation="h", y=y_cats, x=x_vals, marker_color=BLUE_600,
                 marker_line_width=0, text=x_vals, textposition="outside",
-                textfont=dict(size=16, color=INK), cliponaxis=False,
-                hovertemplate="<b>%{y}</b><br>Isolates: %{x}<extra></extra>"))
+                textfont=dict(size=16, color=INK), cliponaxis=False, customdata=sp_cust,
+                hovertemplate="<b>%{y}</b><br>Isolates: %{x}"
+                              + lab_hover.replace("LAB", "0") + "<extra></extra>"))
             style_fig(fig, max(340, 40 * len(y_cats)), bottom=30)
             set_titles(fig, "<b>Number of isolates</b>", "")
             fig.update_xaxes(range=[0, (max(x_vals) if x_vals else 1) * 1.18])
@@ -1483,8 +1509,8 @@ with tab2:
         # Resistance profile (cumulative antibiogram): per organism, and all combined
         sir_cols = [c for c in ALL_ABX if c in df.columns and df[c].isin(['S', 'I', 'R']).any()]
         if sir_cols:
-            long_all = df[["Isolate"] + sir_cols].melt(
-                id_vars=["Isolate"], var_name="ABx", value_name="Res")
+            long_all = df[["Isolate", "Laboratory"] + sir_cols].melt(
+                id_vars=["Isolate", "Laboratory"], var_name="ABx", value_name="Res")
             long_all = long_all[long_all["Res"].isin(["S", "I", "R"])]
             long_all["Res"] = long_all["Res"].map({'S': 'Susceptible', 'I': 'Intermediate', 'R': 'Resistant'})
 
@@ -1504,15 +1530,17 @@ with tab2:
                 for (a, r), grp in long_sub.groupby(['ABx', 'Res'])['Isolate']:
                     vc = grp.value_counts()
                     org_map[(a, r)] = "<br>".join(f"{name} ×{c}" if c > 1 else name for name, c in vc.items())
+                lab_map = {key: _lab_breakdown(grp) for key, grp in long_sub.groupby(['ABx', 'Res'])}
                 fig = go.Figure()
                 for res in ["Resistant", "Intermediate", "Susceptible"]:
-                    cdata = [[int(ct.loc[a, res]), org_map.get((a, res), "")] for a in order_cats]
+                    cdata = [[int(ct.loc[a, res]), org_map.get((a, res), ""), lab_map.get((a, res), "none")]
+                             for a in order_cats]
                     fig.add_bar(orientation="h", y=labels,
                         x=[round(pct.loc[a, res], 1) for a in order_cats], name=res,
                         marker_color=SIR_CMAP[res], marker_line=dict(color="white", width=1),
                         customdata=cdata,
                         hovertemplate="<b>%{y}</b><br>" + res + ": %{x:.0f}% (%{customdata[0]} isolates)"
-                                      "<br>%{customdata[1]}<extra></extra>")
+                                      "<br>%{customdata[1]}" + lab_hover.replace("LAB", "2") + "<extra></extra>")
                 style_fig(fig, max(300, 28 * len(order_cats) + 70), bottom=40)
                 fig.update_layout(barmode="stack",
                     legend=dict(orientation="h", yanchor="bottom", y=1.02, x=0, title="",
@@ -1565,12 +1593,14 @@ with tab2:
             clean_sites = df[~df["Site"].isin(["nan", "NA", "Na", ""])]
             s_counts = clean_sites["Site"].value_counts().sort_values(ascending=True)
             ys, xs = s_counts.index.tolist(), [int(v) for v in s_counts.values]
-            s_cust = [[_org_breakdown(clean_sites[clean_sites["Site"] == site])] for site in ys]
+            s_cust = [[_org_breakdown(clean_sites[clean_sites["Site"] == site]),
+                       _lab_breakdown(clean_sites[clean_sites["Site"] == site])] for site in ys]
             figs = go.Figure(go.Bar(orientation="h", y=ys, x=xs, marker_color=BLUE_500,
                 marker_line_width=0, text=xs, textposition="outside",
                 textfont=dict(size=16, color=INK), cliponaxis=False, customdata=s_cust,
                 hovertemplate="<b>%{y}</b><br>Isolates: %{x}"
-                              "<br><br><b>Organisms found</b><br>%{customdata[0]}<extra></extra>"))
+                              "<br><br><b>Organisms found</b><br>%{customdata[0]}"
+                              + lab_hover.replace("LAB", "1") + "<extra></extra>"))
             style_fig(figs, max(300, 44 * len(ys)), bottom=30)
             set_titles(figs, "<b>Number of isolates</b>", "")
             figs.update_xaxes(range=[0, (max(xs) if xs else 1) * 1.2])
@@ -1589,8 +1619,8 @@ with tab2:
                     b_counts = sub["Breed"].value_counts().sort_values(ascending=True)
                     yb = b_counts.index.tolist()
                     xb = [int(v) for v in b_counts.values]
-                    b_cust = [[_org_breakdown(clean[(clean["Species"] == host) &
-                                                    (clean["Breed"] == breed)])] for breed in yb]
+                    b_cust = [[_org_breakdown(clean[(clean["Species"] == host) & (clean["Breed"] == breed)]),
+                               _lab_breakdown(sub[sub["Breed"] == breed])] for breed in yb]
                     n_an = len(sub)
                     st.markdown(
                         f"<div style='color:{BLUE_800};font-size:1.05rem;font-weight:800;"
@@ -1601,7 +1631,8 @@ with tab2:
                         marker_line_width=0, text=xb, textposition="outside",
                         textfont=dict(size=16, color=INK), cliponaxis=False, customdata=b_cust,
                         hovertemplate="<b>%{y}</b><br>Animals: %{x}"
-                                      "<br><br><b>Organisms found</b><br>%{customdata[0]}<extra></extra>"))
+                                      "<br><br><b>Organisms found</b><br>%{customdata[0]}"
+                                      + lab_hover.replace("LAB", "1") + "<extra></extra>"))
                     style_fig(figb, max(180, 40 * len(yb)) + 10, bottom=30)
                     set_titles(figb, "<b>Number of animals</b>", "")
                     figb.update_xaxes(range=[0, (max(xb) if xb else 1) * 1.2], dtick=1)
