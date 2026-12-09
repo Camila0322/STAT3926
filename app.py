@@ -879,10 +879,10 @@ def parse_pdf_metadata(file_object):
     return records
 
 
-def _external_records(data, lab):
+def _external_records(data, lab, progress=None):
     """Records from an IDEXX or VetLab report, in the same shape parse_pdf_metadata returns."""
     label = LAB_LABELS[lab]
-    parsed, notes = lab_parsers.parse_external_report(data, lab)
+    parsed, notes = lab_parsers.parse_external_report(data, lab, progress)
     # MICs are not kept in the master sheet, and no-isolate reports get their own list.
     notes = [n for n in notes if "MIC for" not in n and "no isolates with" not in n
              and "no susceptibility table" not in n and "no rows read under" not in n
@@ -922,17 +922,17 @@ def _external_records(data, lab):
     return records, [f"{label}: {note}" for note in notes]
 
 
-def parse_report(file_object):
+def parse_report(file_object, progress=None):
     """Read one uploaded PDF with the parser for its laboratory.
     Returns (records, notes). Anything not recognised as IDEXX or VetLab goes to the
-    USYD parser exactly as before."""
+    USYD parser exactly as before. progress(page, pages) reports on long scanned files."""
     if lab_parsers is not None:
         data = file_object.getvalue() if hasattr(file_object, "getvalue") else file_object.read()
         if hasattr(file_object, "seek"):
             file_object.seek(0)
         lab = lab_parsers.detect_lab(data)
         if lab in LAB_LABELS:
-            return _external_records(data, lab)
+            return _external_records(data, lab, progress)
         if lab == "scan":
             if not lab_parsers.ocr_available():
                 raise ValueError("this is a scanned report and OCR (Tesseract) is not ready on the server. "
@@ -1262,12 +1262,16 @@ with tab1:
         section("Upload sources")
         c1, c2 = st.columns(2)
         with c1:
-            st.markdown("**AST logging sheet (Excel)**")
+            st.markdown("**AST logging sheet (Excel, optional)**")
             ast_file = st.file_uploader("AST logging sheet", type=["xlsx"], label_visibility="collapsed")
         with c2:
-            st.markdown("**PDF reports**")
+            st.markdown("**PDF reports (USYD, IDEXX or VetLab)**")
             pdf_files = st.file_uploader("PDF reports", type=["pdf"], accept_multiple_files=True,
                                          label_visibility="collapsed")
+        st.markdown(
+            "<div class='mode-note'>Reports on their own are enough for the master sheet and the "
+            "Analytics tab. The AST logging sheet is only needed to cross-check USYD reports. "
+            "Scanned reports take a few seconds per page.</div>", unsafe_allow_html=True)
         run = st.button("Process")
 
     pb = None   # progress bar; completed to 100% only once the table and button render
@@ -1282,7 +1286,12 @@ with tab1:
                 # Reading fills the bar to 70%, leaving room for the build + Excel stages.
                 pb.progress(0.7 * i / total, text=f"Reading ({i + 1}/{total}): {f.name}")
                 try:
-                    recs, notes = parse_report(f)
+                    def page_progress(page, pages, i=i, name=f.name):
+                        # Moves the bar within one long scanned file, page by page.
+                        pb.progress(0.7 * (i + page / pages) / total,
+                                    text=f"Reading ({i + 1}/{total}): {name}, page {page} of {pages}")
+
+                    recs, notes = parse_report(f, page_progress)
                     for r in recs:
                         r["_file"] = f.name
                     lab_notes.extend(f"{f.name}: {note}" for note in notes)
