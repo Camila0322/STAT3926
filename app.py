@@ -1473,9 +1473,10 @@ with tab2:
             """Laboratories behind a chart slice, as a hover list with counts."""
             vc = frame["Laboratory"].value_counts()
             ordered = sorted(vc.items(), key=lambda kv: (kv[0] != USYD_LAB, kv[0]))
-            return "<br>".join(f"{name} ({int(c)})" for name, c in ordered) or "none"
+            return ", ".join(f"{name} ({int(c)})" for name, c in ordered) or "none"
 
-        lab_hover = "<br><br><b>Laboratory</b><br>%{customdata[LAB]}" if show_labs else ""
+        # One line, so the hover box stays short enough to fit inside small charts.
+        lab_hover = "<br><br><b>Laboratory:</b> %{customdata[LAB]}" if show_labs else ""
         clean = df[~df["Isolate"].isin(["nan", "NA", "Na", ""])]
 
         # KPI strip
@@ -1619,7 +1620,7 @@ with tab2:
                     b_counts = sub["Breed"].value_counts().sort_values(ascending=True)
                     yb = b_counts.index.tolist()
                     xb = [int(v) for v in b_counts.values]
-                    b_cust = [[_org_breakdown(clean[(clean["Species"] == host) & (clean["Breed"] == breed)]),
+                    b_cust = [[_org_breakdown(clean[(clean["Species"] == host) & (clean["Breed"] == breed)], top=4),
                                _lab_breakdown(sub[sub["Breed"] == breed])] for breed in yb]
                     n_an = len(sub)
                     st.markdown(
@@ -1633,7 +1634,9 @@ with tab2:
                         hovertemplate="<b>%{y}</b><br>Animals: %{x}"
                                       "<br><br><b>Organisms found</b><br>%{customdata[0]}"
                                       + lab_hover.replace("LAB", "1") + "<extra></extra>"))
-                    style_fig(figb, max(180, 40 * len(yb)) + 10, bottom=30)
+                    # Tall enough for the hover box to fit even with one breed; bars kept slim.
+                    style_fig(figb, max(300, 40 * len(yb) + 110), bottom=30)
+                    figb.update_traces(width=min(0.7, 0.2 * len(yb)))
                     set_titles(figb, "<b>Number of animals</b>", "")
                     figb.update_xaxes(range=[0, (max(xb) if xb else 1) * 1.2], dtick=1)
                     figb.update_yaxes(type="category", tickmode="linear", automargin=True)
