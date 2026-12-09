@@ -19,13 +19,35 @@ import re
 
 import pdfplumber
 
+import hashlib
+
 try:  # OCR is only needed for scanned reports (IDEXX printouts)
     import pytesseract
-    pytesseract.get_tesseract_version()  # raises if the Tesseract program is not installed
-    OCR_AVAILABLE = True
 except Exception:  # pragma: no cover
     pytesseract = None
-    OCR_AVAILABLE = False
+
+_OCR_READY = False
+
+
+def ocr_available():
+    """True once the Tesseract program can be run. Checked when needed, not at import,
+    so the app can start while Tesseract is still being installed in the background."""
+    global _OCR_READY
+    if _OCR_READY:
+        return True
+    if pytesseract is None:
+        return False
+    try:
+        pytesseract.get_tesseract_version()
+        _OCR_READY = True
+    except Exception:
+        pass
+    return _OCR_READY
+
+
+# OCR of a page is slow, so the result is kept while one file is being processed:
+# the page read to identify the lab is not read a second time by the parser.
+_OCR_CACHE = {}
 
 OCR_DPI = 300
 LOW_QUALITY_CONF = 80  # mean OCR word confidence below this adds a "poor scan" note
@@ -219,9 +241,18 @@ def _deskew(gray):
     return gray.rotate(best, resample=Image.BICUBIC, fillcolor=255)
 
 
-def _ocr_page(page):
+def _ocr_page(page, key=None):
     """OCR one page -> (image, lines); each line is a list of word dicts
     (text, x0, x1, top, bottom) in pixels at OCR_DPI."""
+    if key is not None and key in _OCR_CACHE:
+        return _OCR_CACHE[key]
+    result = _ocr_page_uncached(page)
+    if key is not None:
+        _OCR_CACHE[key] = result
+    return result
+
+
+def _ocr_page_uncached(page):
     from PIL import ImageFilter
     img = page.to_image(resolution=OCR_DPI).original.convert("L")
     img = _deskew(img.filter(ImageFilter.MedianFilter(3)))  # despeckle, then straighten
@@ -270,11 +301,11 @@ def _text_lines(page):
     return [sorted(ws, key=lambda w: w["x0"]) for ws in out]
 
 
-def _page_lines(page):
+def _page_lines(page, key=None):
     """(image or None, lines, pixels-per-point). OCR only when the page has no text."""
     if len((page.extract_text() or "").strip()) >= 50:
         return None, _text_lines(page), 1.0
-    img, lines = _ocr_page(page)
+    img, lines = _ocr_page(page, key)
     return img, lines, OCR_DPI / 72.0
 
 
@@ -292,8 +323,9 @@ def detect_lab(pdf_bytes):
         text = "\n".join((p.extract_text() or "") for p in pdf.pages[:2])
         if len(text.strip()) < 50 and pdf.pages:
             scanned = True
-            if OCR_AVAILABLE:
-                _, lines = _ocr_page(pdf.pages[0])
+            if ocr_available():
+                _OCR_CACHE.clear()
+                _, lines = _ocr_page(pdf.pages[0], key=(hashlib.md5(pdf_bytes).hexdigest(), 0))
                 text = "\n".join(_line_text(ws) for ws in lines)
     low = text.lower()
     if re.search(r"our ref[:.]?\s*(cp\s*)?\d{2}-\d{4,5}|veterinary pathology diagnostic|university of sydney", low):
@@ -431,8 +463,8 @@ def _result_letter(tok):
     return None
 
 
-def _parse_idexx_page(page, notes, pno):
-    img, lines, scale = _page_lines(page)
+def _parse_idexx_page(page, notes, pno, key=None):
+    img, lines, scale = _page_lines(page, key)
     texts = [_line_text(ws) for ws in lines]
     if img is not None:
         confs = [w["conf"] for ws in lines for w in ws if len(w["text"]) > 2]
@@ -569,12 +601,13 @@ def parse_idexx(pdf_bytes):
     """One PDF may hold pages from several IDEXX reports; isolates are grouped by LAB #."""
     notes, groups, order = [], {}, []
     last_ref = None
+    digest = hashlib.md5(pdf_bytes).hexdigest()
     with pdfplumber.open(io.BytesIO(pdf_bytes)) as pdf:
         for pno, page in enumerate(pdf.pages, 1):
-            if len((page.extract_text() or "").strip()) < 50 and not OCR_AVAILABLE:
+            if len((page.extract_text() or "").strip()) < 50 and not ocr_available():
                 notes.append(f"Page {pno} is a scan and needs OCR (Tesseract), which is not installed")
                 continue
-            meta, isolates = _parse_idexx_page(page, notes, pno)
+            meta, isolates = _parse_idexx_page(page, notes, pno, key=(digest, pno - 1))
             ref = meta.get("Lab Reference") or last_ref or "?"
             last_ref = ref
             if ref not in groups:
@@ -635,7 +668,10 @@ def parse_external_report(pdf_bytes, lab=None):
     if lab == "vetlab":
         return parse_vetlab(pdf_bytes)
     if lab == "idexx":
-        return parse_idexx(pdf_bytes)
+        try:
+            return parse_idexx(pdf_bytes)
+        finally:
+            _OCR_CACHE.clear()  # page images are large; do not keep them between files
     raise ValueError("Not a VetLab or IDEXX report; use the USYD parser")
 
 
