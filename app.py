@@ -1271,7 +1271,8 @@ with tab1:
         st.markdown(
             "<div class='mode-note'>Reports on their own are enough for the master sheet and the "
             "Analytics tab. The AST logging sheet is only needed to cross-check USYD reports. "
-            "Scanned reports take a few seconds per page.</div>", unsafe_allow_html=True)
+            "Scanned reports are slow: they can take up to half a minute per page on this server, "
+            "so keep this tab open until it finishes.</div>", unsafe_allow_html=True)
         run = st.button("Process")
 
     pb = None   # progress bar; completed to 100% only once the table and button render
@@ -1279,7 +1280,7 @@ with tab1:
         if not pdf_files:
             st.error("Upload the PDF reports. Add the AST logging sheet as well to cross-check and add susceptibility.")
         else:
-            pdf_records, bad, cp_files, no_cp, lab_notes = [], [], {}, [], []
+            pdf_records, bad, cp_files, no_cp, lab_notes, file_dupes = [], [], {}, [], [], []
             total = len(pdf_files)
             pb = st.progress(0.0, text=f"Reading reports (0/{total})…")
             for i, f in enumerate(pdf_files):
@@ -1294,7 +1295,13 @@ with tab1:
                     recs, notes = parse_report(f, page_progress)
                     for r in recs:
                         r["_file"] = f.name
-                    lab_notes.extend(f"{f.name}: {note}" for note in notes)
+                    for note in notes:
+                        # A report repeated inside one combined file is a duplicate, not a reading problem.
+                        m = re.match(r"(.+?): (\S+) appears (\d+) times in this file$", note)
+                        if m:
+                            file_dupes.append(f"{m.group(1)} {m.group(2)} appears {m.group(3)} times in {f.name}")
+                        else:
+                            lab_notes.append(f"{f.name}: {note}")
                     for cp in {r["_cp_key"] for r in recs if r["_cp_key"]}:
                         cp_files.setdefault(cp, []).append(f.name)
                     if recs and not any(r["_cp_key"] for r in recs):
@@ -1303,7 +1310,7 @@ with tab1:
                 except Exception as e:
                     bad.append(f"{f.name}: {e}")
             pb.progress(0.75, text="Reports read. Building the master table…")
-            dupes = find_duplicate_uploads(cp_files, pdf_files)
+            dupes = find_duplicate_uploads(cp_files, pdf_files) + file_dupes
             # Reports with no isolate (no growth): listed so the case count adds up.
             def _report_label(r):
                 """CP number for USYD, 'IDEXX 3001234567' for other labs, the file name if neither."""
