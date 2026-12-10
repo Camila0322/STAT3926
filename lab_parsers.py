@@ -253,9 +253,11 @@ def _ocr_page(page, key=None):
 
 
 def _ocr_page_uncached(page):
-    from PIL import ImageFilter
+    import cv2
+    import numpy as np
+    from PIL import Image
     img = page.to_image(resolution=OCR_DPI).original.convert("L")
-    img = _deskew(img.filter(ImageFilter.MedianFilter(3)))  # despeckle, then straighten
+    img = _deskew(Image.fromarray(cv2.medianBlur(np.asarray(img), 3)))  # despeckle, then straighten
     d = pytesseract.image_to_data(img, config="--psm 6", output_type=pytesseract.Output.DICT)
     words = []
     for i, txt in enumerate(d["text"]):
@@ -499,6 +501,13 @@ def _parse_idexx_page(page, notes, pno, key=None):
     meta["Age"] = grab_left(r"AGE\W*(\d+\s*YEARS?(?:\s*\d+\s*MONTHS?)?|\d+\s*MONTHS?|\d+\s*WEEKS?)")
     meta["Breed"] = grab_left(r"BREED\W*([A-Za-z][A-Za-z ]+)$")
     meta["Sample Type"] = grab(r"SAMPLES RECEIVED:\s*(.+)")
+    # Used to spot the same report twice in one file, and pages that are not IDEXX pages.
+    page_of = grab(r"Page\s*(\d+)\s*of\s*\d+")
+    meta["_page_of"] = int(page_of) if page_of else None
+    whole = " ".join(texts)
+    meta["_words"] = len(whole.split())
+    meta["_idexx"] = bool(meta["Lab Reference"] or re.search(
+        r"idexx|lab enquiries|samples received|microbiology|isolate\s*\d", whole, re.I))
 
     site = source = None
     i = 0
@@ -601,7 +610,7 @@ def parse_idexx(pdf_bytes, progress=None):
     """One PDF may hold pages from several IDEXX reports; isolates are grouped by LAB #.
     progress(page_number, page_count) is called after each page, so a long scanned
     file can show how far it has got."""
-    notes, groups, order = [], {}, []
+    notes, groups, order, foreign = [], {}, [], []
     last_ref = None
     digest = hashlib.md5(pdf_bytes).hexdigest()
     with pdfplumber.open(io.BytesIO(pdf_bytes)) as pdf:
@@ -612,7 +621,8 @@ def parse_idexx(pdf_bytes, progress=None):
                 continue
             meta, isolates = _parse_idexx_page(page, notes, pno, key=(digest, pno - 1))
             # Free this page's image and layout data straight away: a long scanned file
-            # would otherwise hold every page in memory until the end.
+            # would otherwise hold every page in memory until the end. Nothing is written
+            # to disk or kept after the run.
             _OCR_CACHE.pop((digest, pno - 1), None)
             try:
                 page.flush_cache()
@@ -621,15 +631,55 @@ def parse_idexx(pdf_bytes, progress=None):
                 pass
             if progress is not None:
                 progress(pno, total)
+            if not meta.get("_idexx"):
+                if meta.get("_words", 0) >= 15:   # not blank, but not an IDEXX page
+                    foreign.append(pno)
+                continue
             ref = meta.get("Lab Reference") or last_ref or "?"
             last_ref = ref
             if ref not in groups:
-                groups[ref] = {"meta": {}, "isolates": []}
+                groups[ref] = {"meta": {}, "isolates": [], "pages": [], "copies": 1}
                 order.append(ref)
+            g = groups[ref]
+            if meta.get("_page_of") is None:
+                # No readable "Page x of y" footer: treat a page with the same details,
+                # the same isolates and about the same amount of text as a repeat.
+                sig = (meta.get("Species"), meta.get("Report Date"), round(meta.get("_words", 0) / 20),
+                       tuple((i["Isolate"], tuple(sorted(i["results"].items()))) for i in isolates))
+                g.setdefault("sigs", []).append(sig)
+                g["copies"] = max(g["copies"], g["sigs"].count(sig))
+            # The same page of the same report again (for example the report was added to
+            # the combined file twice): count it, and do not read its isolates a second time.
+            page_key = meta.get("_page_of")
+            if page_key is not None and page_key in g["pages"]:
+                g["copies"] = max(g["copies"], g["pages"].count(page_key) + 1)
+                g["pages"].append(page_key)
+                continue
+            g["pages"].append(page_key)
             for k, v in meta.items():
-                if v and not groups[ref]["meta"].get(k):
-                    groups[ref]["meta"][k] = v
-            groups[ref]["isolates"].extend(isolates)
+                if v and not k.startswith("_") and not g["meta"].get(k):
+                    g["meta"][k] = v
+            g["isolates"].extend(isolates)
+
+    for ref in order:
+        g = groups[ref]
+        # Fallback when the "Page x of y" footer could not be read: identical isolates
+        # (same organism, site and results) under one lab number are the same report twice.
+        seen, unique = {}, []
+        for iso in g["isolates"]:
+            sig = (iso["Isolate"], iso.get("Site"), tuple(sorted(iso["results"].items())))
+            seen[sig] = seen.get(sig, 0) + 1
+            if seen[sig] == 1:
+                unique.append(iso)
+        if seen:
+            g["copies"] = max(g["copies"], max(seen.values()))
+        g["isolates"] = unique
+        if g["copies"] > 1 and ref != "?":
+            notes.append(f"{ref} appears {g['copies']} times in this file")
+    if foreign:
+        shown = ", ".join(map(str, foreign[:12])) + (" and more" if len(foreign) > 12 else "")
+        notes.append(f"{len(foreign)} page{'s' if len(foreign) != 1 else ''} in this file ({shown}) "
+                     f"did not look like IDEXX report pages and were not read")
 
     if "?" in groups:  # lab number unreadable on the first page(s): join them to the report that follows
         orphan = groups.pop("?")
@@ -666,6 +716,7 @@ def parse_idexx(pdf_bytes, progress=None):
             key = iso["Site"].title() if iso.get("Site") else "NA"
             site_counts[key] = site_counts.get(key, 0) + 1
         for iso in g["isolates"]:
+            iso = dict(iso)
             rec = dict(base)
             src, site = iso.pop("Source"), iso.pop("Site")
             rec["Sample Type"] = (src or m.get("Sample Type") or "NA").title() if (src or m.get("Sample Type")) else "NA"
