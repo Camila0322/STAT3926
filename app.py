@@ -206,6 +206,7 @@ ABX_FULL = {
     "VA30": "Vancomycin", "Ceftiofur": "Ceftiofur", "Polymyxin B": "Polymyxin B",
     "Pradofloxacin": "Pradofloxacin", "Tobramycin": "Tobramycin",
     "Ciprofloxacin": "Ciprofloxacin", "Norfloxacin": "Norfloxacin",
+    "Florfenicol": "Florfenicol", "Mupirocin": "Mupirocin",
 }
 
 PDF_COLUMNS = [
@@ -238,7 +239,7 @@ PDF_ABX_MAP = {
 REPORT_ONLY_ABX = ["Ceftiofur", "Polymyxin B", "Pradofloxacin", "Tobramycin"]
 # Antibiotics only other laboratories report. Their columns are dropped from the
 # output when no uploaded report has a value, so a USYD-only run looks as before.
-EXTERNAL_ONLY_ABX = ["Ciprofloxacin", "Norfloxacin"]
+EXTERNAL_ONLY_ABX = ["Ciprofloxacin", "Florfenicol", "Mupirocin", "Norfloxacin"]
 # Output order: alphabetical by full drug name. CANON_ABBREVS keeps the AST logging
 # sheet's own column order, which is what the sheet reader relies on.
 ALL_ABX = sorted(CANON_ABBREVS + REPORT_ONLY_ABX + EXTERNAL_ONLY_ABX,
@@ -255,6 +256,7 @@ EXTERNAL_ABX_MAP = {
     "cefazolin": "CZN 30", "cefovecin": "CVN30", "cefoxitin": "FOX30", "ceftazidime": "CAZ30",
     "ceftiofur": "Ceftiofur", "cephalexin": "CL30", "chloramphenicol": "C30",
     "ciprofloxacin": "Ciprofloxacin", "clindamycin": "CC2", "doxycycline": "DO30",
+    "florfenicol": "Florfenicol", "mupirocin": "Mupirocin",
     "enrofloxacin": "ENR5", "erythromycin": "E15", "fusidic acid": "FA10", "gentamicin": "GM 10",
     "imipenem": "IPM10", "marbofloxacin": "MAR", "neomycin": "N30", "nitrofurantoin": "F/M300",
     "norfloxacin": "Norfloxacin", "oxacillin": "OX1", "penicillin": "P10",
