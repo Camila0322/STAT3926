@@ -102,6 +102,8 @@ DRUG_SYNONYMS = {
     "enrofloxacin": "enrofloxacin",
     "erythromycin": "erythromycin",
     "fusidic acid": "fusidic acid",
+    "sodium fusidate": "fusidic acid",
+    "mupirocin": "mupirocin",
     "gentamicin": "gentamicin",
     "imipenem": "imipenem",
     "marbofloxacin": "marbofloxacin",
@@ -184,19 +186,27 @@ def _sex(s):
     return sex, neut
 
 
+_MR = r"meth\w*\s*[/(]?\s*(?:oxacillin)?\s*\)?\s*[- ]*(?:resistant|r\b)"
+
+
 def clean_organism(raw):
-    """'ESBL producing E.coli' -> ('Escherichia coli', 'ESBL').
+    """'Mixed growth including light growth of:ESBL producing E.coli' -> ('Escherichia coli', 'ESBL').
+    'Meth/oxacillin resistant S. pseudintermedius' -> ('Staphylococcus pseudintermedius', 'MR').
     'Methicillin R Staph pseudintermedius/intermedius*' -> ('Staphylococcus pseudintermedius', 'MR')."""
     s = re.sub(r"\s+", " ", (raw or "").replace("*", " ")).strip()
     s = re.sub(r"^[^A-Za-z]+", "", s)
     marker = []
     if re.search(r"\bESBL\b", s, re.I):
         marker.append("ESBL")
-    if re.search(r"meth(icillin)?(/oxacillin)?\s*(r\b|resistant)|\bMRS[AP]?\b", s, re.I):
+    if re.search(_MR + r"|\bMRS[AP]?\b", s, re.I):
         marker.append("MR")
-    s = re.sub(r"^(scanty|light|moderate|heavy|profuse|pure|mixed)?\s*(mixed\s+)?growth\s*(of)?\s*:?\s*", "", s, flags=re.I)
+    # the growth description comes first and ends with a colon ("Few colonies of:", "Heavy growth:")
+    if ":" in s and re.search(r"growth|colon", s.split(":", 1)[0], re.I):
+        s = s.split(":", 1)[1]
+    s = re.sub(r"^(mixed growth including\s+)?(a\s+)?(few colonies|(scanty|light|moderate|heavy|profuse|pure|mixed)?\s*(mixed\s+)?growth)\s*(of)?\s*:?\s*",
+               "", s.strip(), flags=re.I)
     s = re.sub(r"\bESBL[- ]producing\b|\bESBL\b", "", s, flags=re.I)
-    s = re.sub(r"\bmeth(icillin)?(/oxacillin)?[- ]*(resistant|r)\b", "", s, flags=re.I)
+    s = re.sub(_MR, "", s, flags=re.I)
     s = re.sub(r"/intermedius\b", "", s, flags=re.I)
     toks = re.sub(r"\s+", " ", s).strip(" :.-").split()
     while len(toks) > 1 and not re.search(r"[A-Za-z]{3}", toks[-1]) and toks[-1].lower().strip(".") not in ("sp", "spp"):
@@ -204,7 +214,10 @@ def clean_organism(raw):
     s = " ".join(toks)
     m = re.match(r"^([A-Za-z]+)\.\s*([a-z].*)$", s) or re.match(r"^(Staph|Strep)\s+([a-z].*)$", s, re.I)
     if m and m.group(1).lower() in GENUS_ABBREV:
-        s = f"{GENUS_ABBREV[m.group(1).lower()]} {m.group(2)}"
+        abbrev, species = m.group(1).lower(), m.group(2)
+        # "S." is only expanded when the species is a known staphylococcus
+        if abbrev != "s" or species.split()[0].lower() in STAPH_SPECIES:
+            s = f"{GENUS_ABBREV[abbrev]} {species}"
     return (s or "NA"), "/".join(marker)
 
 
@@ -433,15 +446,15 @@ def _ocr_cell(img, box, whitelist):
     return pytesseract.image_to_string(crop, config=cfg).strip()
 
 
-def _has_bar(img, rx, yc):
+def _has_bar(img, rx, yc, left=30, right=75):
     """A lone capital I is often dropped or read as '|' by OCR, and a stray mark can
     read the same way. Confirm it from the pixels: the result cell must hold exactly
     one mark, and it must be a narrow stroke the height of a capital letter."""
     import cv2
     import numpy as np
     u = OCR_DPI / 300.0
-    x0, y0 = int(rx - 30 * u), int(yc - 23 * u)
-    cell = np.asarray(img.crop((x0, y0, int(rx + 75 * u), int(yc + 23 * u))))
+    x0, y0 = int(rx - left * u), int(yc - 23 * u)
+    cell = np.asarray(img.crop((x0, y0, int(rx + right * u), int(yc + 23 * u))))
     n, _, stats, _ = cv2.connectedComponentsWithStats((cell < 150).astype("uint8"), connectivity=8)
     marks = [st for st in stats[1:] if st[cv2.CC_STAT_AREA] >= 12 * u * u]
     if len(marks) != 1:
@@ -465,153 +478,231 @@ def _result_letter(tok):
     return None
 
 
-def _parse_idexx_page(page, notes, pno, key=None):
-    img, lines, scale = _page_lines(page, key)
-    texts = [_line_text(ws) for ws in lines]
-    if img is not None:
-        confs = [w["conf"] for ws in lines for w in ws if len(w["text"]) > 2]
-        if confs and sum(confs) / len(confs) < LOW_QUALITY_CONF:
-            notes.append(f"Page {pno}: poor scan quality, check every value on this page against the report")
-    meta, isolates = {}, []
+STAPH_SPECIES = {"pseudintermedius", "intermedius", "aureus", "schleiferi", "coagulans", "felis",
+                 "epidermidis", "haemolyticus", "hyicus", "delphini", "sciuri", "saprophyticus"}
 
-    def grab(pat, flags=re.I):
-        for t in texts:
-            m = re.search(pat, t, flags)
-            if m:
-                return m.group(1).strip()
+SAMPLE_WORDS = ("swab", "urine", "tissue", "fluid", "biopsy", "blood", "faeces", "feces", "milk",
+                "aspirate", "hair", "nail", "implant", "wash", "lavage")
+
+
+def _field_run(ws, label, scale, page_w):
+    """Words that follow a label at the start of a line ('BREED: POODLE, TOY').
+    On IDEXX reports the next column holds the owner and clinic details, so only
+    words that start inside the left-hand column are read and nothing from the
+    next column is kept."""
+    if not ws or not re.fullmatch(label + r"\W*", ws[0]["text"]):
         return None
+    run, prev = [], ws[0]
+    for nxt in ws[1:]:
+        gap_ok = nxt["x0"] - prev["x1"] <= (40 if run else 30) * scale / 1.0 * (1 if run else 1.4)
+        if nxt["x0"] >= page_w * 0.315 or not gap_ok:
+            break
+        run.append(nxt["text"])
+        prev = nxt
+    return " ".join(run).strip(" :;,.") or None
 
-    # Patient details sit in the left-hand column; the clinic's name and address are
-    # printed beside them, so only the left third of the page is read for these.
-    page_w = img.width if img is not None else float(page.width)
-    left = [" ".join(w["text"] for w in ws if w["x0"] < page_w * 0.33) for ws in lines]
 
-    def grab_left(pat):
-        for t in left:
+def _idexx_page_meta(img, lines, scale, page_w):
+    """Header details of one IDEXX page (no owner, clinic or vet names)."""
+    texts = [_line_text(ws) for ws in lines]
+    whole = " ".join(texts)
+
+    def grab(pat):
+        for t in texts:
             m = re.search(pat, t, re.I)
             if m:
                 return m.group(1).strip()
         return None
 
+    def field(label):
+        for ws in lines:
+            if ws and ws[0]["x0"] < page_w * 0.12:
+                v = _field_run(ws, label, scale, page_w)
+                if v:
+                    return v
+        return None
+
+    meta = {}
     meta["Lab Reference"] = grab(r"LAB\s*\S{0,3}\s*:?\s*(\d{8,12})")
-    meta["Arrival Date"] = grab(r"RECEIVED\W*([\d/-]{8,10})")
-    meta["Report Date"] = grab(r"REPORTED\W*([\d/-]{8,10})")
-    meta["Species"] = grab_left(r"SPECIES\W*([A-Za-z]+)")
-    meta["Sex"] = grab_left(r"GENDER\W*((?:FE)?MALE(?:\s+(?:NEUTERED|ENTIRE|SPAYED|DESEXED))?)")
-    meta["Age"] = grab_left(r"AGE\W*(\d+\s*YEARS?(?:\s*\d+\s*MONTHS?)?|\d+\s*MONTHS?|\d+\s*WEEKS?)")
-    meta["Breed"] = grab_left(r"BREED\W*([A-Za-z][A-Za-z ]+)$")
-    meta["Sample Type"] = grab(r"SAMPLES RECEIVED:\s*(.+)")
-    # Used to spot the same report twice in one file, and pages that are not IDEXX pages.
-    page_of = grab(r"Page\s*(\d+)\s*of\s*\d+")
-    meta["_page_of"] = int(page_of) if page_of else None
-    whole = " ".join(texts)
+    meta["Arrival Date"] = grab(r"RECEIVED\W*(\d{1,2}[-/]\d{1,2}[-/]\d{2,4})")
+    meta["Report Date"] = grab(r"REPORTED\W*(\d{1,2}[-/]\d{1,2}[-/]\d{2,4})")
+    species = field("SPECIES")
+    meta["Species"] = species.split()[0] if species and re.fullmatch(r"[A-Za-z]{3,}", species.split()[0]) else None
+    breed = field("BREED")
+    meta["Breed"] = breed if breed and re.fullmatch(r"[A-Z][A-Z ,./'()-]+", breed) and len(breed) >= 3 else None
+    sex = field("GENDER")
+    meta["Sex"] = sex if sex and re.search(r"male", sex, re.I) else None
+    age = field("AGE")
+    meta["Age"] = age if age and re.search(r"\d", age) else None
+    meta["Sample Type"] = grab(r"SAMPLES RECEIVED\W*([A-Za-z].+)")
+    page_of = re.search(r"Page\s*(\d+)\s*of\s*(\d+)", whole, re.I)
+    meta["_page_of"] = int(page_of.group(1)) if page_of else None
     meta["_words"] = len(whole.split())
     meta["_idexx"] = bool(meta["Lab Reference"] or re.search(
         r"idexx|lab enquiries|samples received|microbiology|isolate\s*\d", whole, re.I))
+    if re.search(r"\bno (significant )?(bacterial )?growth\b|no bacteria isolated|no aerobic bacteria", whole, re.I):
+        meta["No Growth"] = True
+    return meta
 
-    site = source = None
+
+def _read_idexx_table(img, lines, j, iso, scale, notes, pno):
+    """Read the susceptibility rows under the header line at index j into iso.
+    Returns the index of the first line after the table."""
+    org = iso["Isolate"]
+    hdr = {re.sub(r"[^a-z]", "", w["text"].lower()): w["x0"] for w in lines[j]}
+    rx, mx = hdr.get("result"), hdr.get("mic")
+    if rx is None:
+        notes.append(f"Page {pno}: table columns not found under '{org}', check the report")
+        return j + 1
+    if mx is None:
+        mx = rx + 70 * scale
+    sx = next((x for key, x in hdr.items() if key.startswith("sensitiv")), None)
+    if sx is None:
+        sx = mx + 55 * scale
+    pad = 9.6 * scale
+    name_edge = rx - 36 * scale  # anything left of this is the drug name
+    k = j + 1
+    rows_read = skipped = 0
+    while k < len(lines):
+        ws = lines[k]
+        name_ws = [w for w in ws if w["x0"] < name_edge and re.search(r"[A-Za-z]{3}", w["text"])]
+        res_toks = [w["text"] for w in ws if name_edge <= w["x0"] < mx - pad]
+        mic_toks = [w["text"] for w in ws if mx - pad <= w["x0"] < sx - pad]
+        name = " ".join(w["text"] for w in name_ws)
+        if not name_ws:  # dashed rule under the header, or a blank/speck line
+            k += 1
+            continue
+        drug = canon_drug(name, fuzzy=img is not None)
+        if not drug:
+            letters = [r for r in map(_result_letter, res_toks) if r]
+            if len(name_ws) <= 3 and letters and len(ws) <= 6:
+                notes.append(f"Page {pno}: row '{name}' under {org} is not a drug name the tool knows, check the report")
+                k += 1
+                continue
+            if rows_read == 0 and skipped < 2 and k + 1 < len(lines) and canon_drug(
+                    " ".join(w["text"] for w in lines[k + 1] if w["x0"] < name_edge and re.search(r"[A-Za-z]{3}", w["text"])),
+                    fuzzy=img is not None):
+                skipped += 1   # the dashed rule under the header, read as junk letters
+                k += 1
+                continue
+            break  # prose or the next section: the table has ended
+        rows_read += 1
+        tidy = min(ws, key=lambda w: abs((w["bottom"] - w["top"]) - 27 * scale))
+        yc = (tidy["top"] + tidy["bottom"]) / 2
+        top, bot = yc - 26 * scale, yc + 26 * scale
+        letter = next((r for r in map(_result_letter, res_toks) if r), None)
+        if img is not None and letter in (None, "I", "I?"):
+            letter = "I" if _has_bar(img, rx, yc) else None  # a lone I must be backed by the pixels
+        elif letter == "I?":
+            letter = None
+        if drug in iso["results"]:
+            if iso["results"][drug] != (letter or "CHECK"):
+                notes.append(f"Page {pno}: {name} appears twice under {org} with different results, first value kept")
+            k += 1
+            continue
+        if letter:
+            iso["results"][drug] = letter
+        else:
+            iso["results"][drug] = "CHECK"
+            notes.append(f"Page {pno}: result for {name} ({org}) could not be read, check the report")
+        mic = "".join(mic_toks).replace(" ", "")
+        if mic and not re.search(r"\d", mic):
+            mic = ""  # scanner speck, not a value
+        if mic and not (MIC_RE.match(mic) if img is None else valid_mic(mic)):
+            again = "" if img is None else _ocr_cell(img, (mx - pad, top, sx - pad, bot), "0123456789<>=./").replace(" ", "")
+            if valid_mic(again) and re.sub(r"\D", "", again) == re.sub(r"\D", "", mic):
+                mic = again  # same digits, cleaner operator
+            else:
+                notes.append(f"Page {pno}: MIC for {name} ({org}) read as '{mic}', check the report")
+                mic = mic + " ?"
+        if mic:
+            iso["mic"][drug] = mic
+        k += 1
+    return k
+
+
+def _parse_idexx_tables(img, lines, scale, notes, pno, carry=None, where=None):
+    """Isolates and their susceptibility tables on one page.
+    carry is the last isolate of the previous page of the same report: a table that
+    starts (or continues) at the top of this page, before any new isolate line,
+    belongs to it. Returns (new isolates on this page, last isolate)."""
+    texts = [_line_text(ws) for ws in lines]
+    isolates, cur = [], carry
+    where = where if where is not None else {}
+    site, source = where.get("site"), where.get("source")
     i = 0
     while i < len(lines):
         t = texts[i]
-        m = re.match(r"^\W*Site(?:\s*\d+)?\s*:\s*([A-Za-z][A-Za-z /-]*)", t, re.I)
+        m = re.match(r"^\W*Site(?:\s*\d+)?\s*:\s*([A-Za-z][A-Za-z _/-]*)", t, re.I)
         if m:
-            site = m.group(1).strip()
-        m = re.match(r"^\W*Source\s*:\s*([A-Za-z][A-Za-z /-]*)", t, re.I)
+            site = m.group(1).replace("_", " ").strip()
+        m = re.match(r"^\W*Source\s*:\s*([A-Za-z][A-Za-z _/-]*)", t, re.I)
         if m:
-            source = m.group(1).strip()
-        if re.search(r"\bno (significant )?(bacterial )?growth\b|no bacteria isolated|no aerobic bacteria", t, re.I):
-            meta["No Growth"] = True
+            source = m.group(1).replace("_", " ").strip()
+        m = re.match(r"^\W*Collection Method\W*([A-Za-z][A-Za-z _/-]*)", t, re.I)
+        if m and not site:
+            site = m.group(1).replace("_", " ").strip()
         m = re.match(r"^(?:\S+\s+){0,2}?\W*Isolate\s*\d+\s+(.*)$", t, re.I)
-        if not m:
+        if m:
+            raw = m.group(1)
+            # a long name can wrap onto the next line ("...resistant S." / "pseudintermedius")
+            if i + 1 < len(lines) and re.search(r"(\b[A-Z][a-z]*\.|resistant|producing|of:?)\s*$", raw) \
+                    and re.fullmatch(r"[a-z]{4,}(\s[a-z]+)?", texts[i + 1].strip()):
+                raw = raw + " " + texts[i + 1].strip()
+                i += 1
+            org, marker = clean_organism(raw)
+            cur = {"Isolate": org, "Resistance Marker": marker, "results": {}, "mic": {},
+                   "Site": site, "Source": source,
+                   "_mixed": bool(re.search(r"mixed growth", raw, re.I))}
+            isolates.append(cur)
+            where["n_iso"] = where.get("n_iso", 0) + 1
+            where["extended"] = False
             i += 1
             continue
-        org, marker = clean_organism(m.group(1))
-        iso = {"Isolate": org, "Resistance Marker": marker, "results": {}, "mic": {},
-               "Site": site, "Source": source}
-        # header row gives the column positions
-        j = i + 1
-        while j < len(lines) and not re.search(r"Antibiotic.*Result", texts[j], re.I):
-            j += 1
-        if j >= len(lines):
-            notes.append(f"Page {pno}: no table header found under '{org}'")
-            isolates.append(iso)
-            i += 1
-            continue
-        hdr = {w["text"].lower(): w["x0"] for w in lines[j]}
-        rx, mx = hdr.get("result"), hdr.get("mic")
-        if rx is not None and mx is None:
-            mx = rx + 70 * scale
-        if rx is None:
-            notes.append(f"Page {pno}: table columns not found under '{org}', check the report")
-            isolates.append(iso)
-            i = j + 1
-            continue
-        sx = hdr.get("sensitivity", mx + 96 * scale)
-        if sx is None:
-            sx = mx + 55 * scale
-        pad = 9.6 * scale
-        name_edge = rx - 36 * scale  # anything left of this is the drug name
-        k = j + 1
-        while k < len(lines):
-            ws = lines[k]
-            name_ws = [w for w in ws if w["x0"] < name_edge and re.search(r"[A-Za-z]{3}", w["text"])]
-            res_toks = [w["text"] for w in ws if name_edge <= w["x0"] < mx - pad]
-            mic_toks = [w["text"] for w in ws if mx - pad <= w["x0"] < sx - pad]
-            name = " ".join(w["text"] for w in name_ws)
-            if not name_ws:  # dashed rule under the header, or a blank/speck line
-                k += 1
-                continue
-            drug = canon_drug(name, fuzzy=img is not None)
-            if not drug:
-                letters = [r for r in map(_result_letter, res_toks) if r]
-                if len(name_ws) <= 3 and letters and len(ws) <= 6:
-                    notes.append(f"Page {pno}: row '{name}' under {org} is not a drug name the tool knows, check the report")
-                    k += 1
-                    continue
-                break  # prose or the next section: the table has ended
-            tidy = min(ws, key=lambda w: abs((w["bottom"] - w["top"]) - 27 * scale))
-            yc = (tidy["top"] + tidy["bottom"]) / 2
-            top, bot = yc - 26 * scale, yc + 26 * scale
-            letter = next((r for r in map(_result_letter, res_toks) if r), None)
-            if img is not None and letter in (None, "I", "I?"):
-                letter = "I" if _has_bar(img, rx, yc) else None  # a lone I must be backed by the pixels
-            elif letter == "I?":
-                letter = None
-            if drug in iso["results"]:
-                notes.append(f"Page {pno}: {name} appears twice under {org}, first value kept")
-                k += 1
-                continue
-            if letter:
-                iso["results"][drug] = letter
+        # Some reports add later results as plain lines under an "addendum" heading:
+        #   Extended antibiotic sensitivities below:
+        #   Nitrofurantoin - S
+        if re.search(r"extended antibiotic sensitivit|addendum report", t, re.I):
+            where["extended"] = True
+        elif where.get("extended") and cur is not None:
+            ws = lines[i]
+            name_ws = [w for w in ws if re.search(r"[A-Za-z]{3}", w["text"])]
+            rest = [w for w in ws if w not in name_ws and not re.fullmatch(r"[-–—:=.,]+", w["text"])]
+            drug = canon_drug(" ".join(w["text"] for w in name_ws), fuzzy=img is not None) if name_ws else None
+            if drug and len(rest) == 1 and len(ws) <= 5:
+                tok = rest[0]
+                letter = _result_letter(tok["text"])
+                if img is not None and letter in ("I", "I?"):
+                    # the dash before the letter sits just to the left, so look only at the letter itself
+                    letter = "I" if _has_bar(img, tok["x0"], (tok["top"] + tok["bottom"]) / 2, left=6, right=40) else None
+                elif letter == "I?":
+                    letter = None
+                if where.get("n_iso", 0) > 1:
+                    notes.append(f"Page {pno}: extended result for {drug.capitalize()} could not be matched to one isolate, check the report")
+                elif drug not in cur["results"]:
+                    cur["results"][drug] = letter or "CHECK"
+                    if not letter:
+                        notes.append(f"Page {pno}: extended result for {drug.capitalize()} ({cur['Isolate']}) could not be read, check the report")
+        if re.search(r"Antibiotic.*Result", t, re.I):
+            if cur is None:
+                notes.append(f"Page {pno}: a susceptibility table has no isolate name above it, check the report")
+                i += 1
             else:
-                iso["results"][drug] = "CHECK"
-                notes.append(f"Page {pno}: result for {name} ({org}) could not be read, check the report")
-            mic = "".join(mic_toks).replace(" ", "")
-            if mic and not re.search(r"\d", mic):
-                mic = ""  # scanner speck, not a value
-            if mic and not (MIC_RE.match(mic) if img is None else valid_mic(mic)):
-                again = "" if img is None else _ocr_cell(img, (mx - pad, top, sx - pad, bot), "0123456789<>=./").replace(" ", "")
-                if valid_mic(again) and re.sub(r"\D", "", again) == re.sub(r"\D", "", mic):
-                    mic = again  # same digits, cleaner operator
-                else:
-                    notes.append(f"Page {pno}: MIC for {name} ({org}) read as '{mic}', check the report")
-                    mic = mic + " ?"
-            if mic:
-                iso["mic"][drug] = mic
-            k += 1
-        if not iso["results"]:
-            notes.append(f"Page {pno}: no rows read under {org}, check the report")
-        isolates.append(iso)
-        i = k
-    return meta, isolates
+                i = _read_idexx_table(img, lines, i, cur, scale, notes, pno)
+            continue
+        i += 1
+    where["site"], where["source"] = site, source
+    return isolates, cur
 
 
 def parse_idexx(pdf_bytes, progress=None):
-    """One PDF may hold pages from several IDEXX reports; isolates are grouped by LAB #.
-    progress(page_number, page_count) is called after each page, so a long scanned
-    file can show how far it has got."""
-    notes, groups, order, foreign = [], {}, [], []
-    last_ref = None
+    """One PDF may hold many IDEXX reports. Pages are grouped into reports using the
+    'Page x of y' footer and the LAB number, so a page whose number could not be read
+    still joins the right report, and a table that runs onto the next page stays with
+    its isolate. progress(page_number, page_count) is called after each page."""
+    notes, foreign = [], []
+    segments = []          # one per report copy: {"refs": [...], "meta": {}, "isolates": [], "where": {}}
+    seg, carry, prev_page_of = None, None, None
     digest = hashlib.md5(pdf_bytes).hexdigest()
     with pdfplumber.open(io.BytesIO(pdf_bytes)) as pdf:
         total = len(pdf.pages)
@@ -619,7 +710,37 @@ def parse_idexx(pdf_bytes, progress=None):
             if len((page.extract_text() or "").strip()) < 50 and not ocr_available():
                 notes.append(f"Page {pno} is a scan and needs OCR (Tesseract), which is not installed")
                 continue
-            meta, isolates = _parse_idexx_page(page, notes, pno, key=(digest, pno - 1))
+            img, lines, scale = _page_lines(page, key=(digest, pno - 1))
+            page_w = img.width if img is not None else float(page.width)
+            if img is not None:
+                confs = [w["conf"] for ws in lines for w in ws if len(w["text"]) > 2]
+                if confs and sum(confs) / len(confs) < LOW_QUALITY_CONF:
+                    notes.append(f"Page {pno}: poor scan quality, check every value on this page against the report")
+            meta = _idexx_page_meta(img, lines, scale, page_w)
+            if not meta["_idexx"]:
+                if meta["_words"] >= 15:   # not blank, but not an IDEXX page
+                    foreign.append(pno)
+            else:
+                ref, page_of = meta.get("Lab Reference"), meta.get("_page_of")
+                seg_refs = set(seg["refs"]) if seg else set()
+                new_report = (
+                    seg is None
+                    or page_of == 1
+                    or (page_of is not None and prev_page_of is not None and page_of <= prev_page_of)
+                    or (page_of is None and ref is not None and seg_refs and ref not in seg_refs)
+                )
+                if new_report:
+                    seg = {"refs": [], "meta": {}, "isolates": [], "where": {}}
+                    segments.append(seg)
+                    carry = None
+                if ref:
+                    seg["refs"].append(ref)
+                prev_page_of = page_of
+                for k, v in meta.items():
+                    if v and not k.startswith("_") and not seg["meta"].get(k):
+                        seg["meta"][k] = v
+                found, carry = _parse_idexx_tables(img, lines, scale, notes, pno, carry, seg["where"])
+                seg["isolates"].extend(found)
             # Free this page's image and layout data straight away: a long scanned file
             # would otherwise hold every page in memory until the end. Nothing is written
             # to disk or kept after the run.
@@ -631,72 +752,44 @@ def parse_idexx(pdf_bytes, progress=None):
                 pass
             if progress is not None:
                 progress(pno, total)
-            if not meta.get("_idexx"):
-                if meta.get("_words", 0) >= 15:   # not blank, but not an IDEXX page
-                    foreign.append(pno)
-                continue
-            ref = meta.get("Lab Reference") or last_ref or "?"
-            last_ref = ref
-            if ref not in groups:
-                groups[ref] = {"meta": {}, "isolates": [], "pages": [], "copies": 1}
-                order.append(ref)
-            g = groups[ref]
-            if meta.get("_page_of") is None:
-                # No readable "Page x of y" footer: treat a page with the same details,
-                # the same isolates and about the same amount of text as a repeat.
-                sig = (meta.get("Species"), meta.get("Report Date"), round(meta.get("_words", 0) / 20),
-                       tuple((i["Isolate"], tuple(sorted(i["results"].items()))) for i in isolates))
-                g.setdefault("sigs", []).append(sig)
-                g["copies"] = max(g["copies"], g["sigs"].count(sig))
-            # The same page of the same report again (for example the report was added to
-            # the combined file twice): count it, and do not read its isolates a second time.
-            page_key = meta.get("_page_of")
-            if page_key is not None and page_key in g["pages"]:
-                g["copies"] = max(g["copies"], g["pages"].count(page_key) + 1)
-                g["pages"].append(page_key)
-                continue
-            g["pages"].append(page_key)
-            for k, v in meta.items():
-                if v and not k.startswith("_") and not g["meta"].get(k):
-                    g["meta"][k] = v
-            g["isolates"].extend(isolates)
 
-    for ref in order:
+    # One lab number per report: the one read most often on its pages (so a single
+    # misread digit on one page cannot split or mislabel a report).
+    groups, order = {}, []
+    for seg in segments:
+        ref = max(set(seg["refs"]), key=seg["refs"].count) if seg["refs"] else "NA"
+        if ref == "NA":
+            notes.append("IDEXX: lab number could not be read for one report")
+        if ref not in groups:
+            groups[ref] = {"meta": {}, "isolates": [], "copies": 0}
+            order.append(ref)
         g = groups[ref]
-        # Fallback when the "Page x of y" footer could not be read: identical isolates
-        # (same organism, site and results) under one lab number are the same report twice.
-        seen, unique = {}, []
-        for iso in g["isolates"]:
-            sig = (iso["Isolate"], iso.get("Site"), tuple(sorted(iso["results"].items())))
-            seen[sig] = seen.get(sig, 0) + 1
-            if seen[sig] == 1:
-                unique.append(iso)
-        if seen:
-            g["copies"] = max(g["copies"], max(seen.values()))
-        g["isolates"] = unique
-        if g["copies"] > 1 and ref != "?":
-            notes.append(f"{ref} appears {g['copies']} times in this file")
+        g["copies"] += 1
+        for k, v in seg["meta"].items():
+            g["meta"].setdefault(k, v)
+        g["isolates"].extend(seg["isolates"])
+
     if foreign:
         shown = ", ".join(map(str, foreign[:12])) + (" and more" if len(foreign) > 12 else "")
         notes.append(f"{len(foreign)} page{'s' if len(foreign) != 1 else ''} in this file ({shown}) "
                      f"did not look like IDEXX report pages and were not read")
 
-    if "?" in groups:  # lab number unreadable on the first page(s): join them to the report that follows
-        orphan = groups.pop("?")
-        order.remove("?")
-        if order:
-            tgt = groups[order[0]]
-            tgt["isolates"] = orphan["isolates"] + tgt["isolates"]
-            for k, v in orphan["meta"].items():
-                tgt["meta"].setdefault(k, v)
-        else:
-            groups["NA"], order = orphan, ["NA"]
-            notes.append("IDEXX: lab number could not be read")
-
     records = []
     for ref in order:
         g = groups[ref]
         m = g["meta"]
+        # The same report included twice: isolates that are identical in organism, site
+        # and every result are merged. Anything that differs is kept as its own row.
+        seen, unique = set(), []
+        for iso in g["isolates"]:
+            sig = (iso["Isolate"], iso.get("Site"), tuple(sorted(iso["results"].items())))
+            if sig not in seen:
+                seen.add(sig)
+                unique.append(iso)
+        g["isolates"] = unique
+        if g["copies"] > 1 and ref != "NA":
+            notes.append(f"{ref} appears {g['copies']} times in this file")
+
         base = _new_record("IDEXX")
         base["Lab Reference"] = ref
         base["Arrival Date"] = _date(m.get("Arrival Date"))
@@ -705,24 +798,27 @@ def parse_idexx(pdf_bytes, progress=None):
         base["Breed"] = m["Breed"].title() if m.get("Breed") else "NA"
         base["Age"] = _age(m.get("Age"))
         base["Sex"], base["Neutered"] = _sex(m.get("Sex"))
+        received = m.get("Sample Type") or ""
+        kind = next((w for w in re.findall(r"[a-z]+", received.lower()) if w in SAMPLE_WORDS), None)
+        sample_type = kind.title() if kind else (received.title() if received else "NA")
         if not g["isolates"]:
             rec = dict(base)
             rec["Isolate"] = "No growth" if m.get("No Growth") else "NA"
-            rec["Sample Type"] = m["Sample Type"].title() if m.get("Sample Type") else "NA"
+            rec["Sample Type"] = sample_type
             records.append(rec)
             notes.append(f"{ref}: no isolates with susceptibility results")
         site_counts = {}
         for iso in g["isolates"]:
-            key = iso["Site"].title() if iso.get("Site") else "NA"
+            key = (iso.get("Site") or iso.get("Source") or "").title() or "NA"
             site_counts[key] = site_counts.get(key, 0) + 1
         for iso in g["isolates"]:
             iso = dict(iso)
             rec = dict(base)
-            src, site = iso.pop("Source"), iso.pop("Site")
-            rec["Sample Type"] = (src or m.get("Sample Type") or "NA").title() if (src or m.get("Sample Type")) else "NA"
-            rec["Site"] = site.title() if site else "NA"
+            src, site, mixed = iso.pop("Source"), iso.pop("Site"), iso.pop("_mixed", False)
+            rec["Sample Type"] = sample_type
+            rec["Site"] = (site or src).title() if (site or src) else "NA"
             rec.update(iso)
-            rec["Purity"] = "Pure" if site_counts[rec["Site"]] == 1 else "Mixed"
+            rec["Purity"] = "Mixed" if (mixed or site_counts.get(rec["Site"], 1) > 1) else "Pure"
             records.append(rec)
     return records, notes
 
